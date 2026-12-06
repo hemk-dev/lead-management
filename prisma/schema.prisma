@@ -1,0 +1,170 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../lib/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// Overall status of a lead. Follow-ups are only sent to ACTIVE leads.
+enum LeadStatus {
+  ACTIVE
+  REPLIED
+  INTERESTED
+  NOT_INTERESTED
+  DISQUALIFIED
+  BOUNCED
+  UNSUBSCRIBED
+}
+
+enum CampaignStatus {
+  DRAFT
+  RUNNING
+  PAUSED
+  COMPLETED
+}
+
+/// Progress of one lead inside one campaign.
+enum EnrollmentStatus {
+  ACTIVE // waiting for its next step
+  COMPLETED // all steps sent, no reply
+  STOPPED // stopped because the lead replied / changed status / was removed
+}
+
+enum ReplyKind {
+  REPLY
+  AUTO_REPLY // out-of-office etc. Recorded, does not stop follow-ups
+  BOUNCE
+}
+
+enum EmailLogStatus {
+  SENT
+  FAILED
+}
+
+model Lead {
+  id           String       @id @default(cuid())
+  email        String       @unique
+  firstName    String?
+  lastName     String?
+  company      String?
+  /// Extra CSV columns, usable in templates as {{columnName}}
+  customFields Json?
+  status       LeadStatus   @default(ACTIVE)
+  notes        String?
+  tags         String[]     @default([])
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+  enrollments  Enrollment[]
+  emailLogs    EmailLog[]
+  replies      Reply[]
+
+  @@index([status])
+}
+
+model Template {
+  id        String         @id @default(cuid())
+  name      String
+  subject   String
+  /// HTML body; supports {{firstName}}, {{lastName}}, {{company}}, {{email}} and custom fields
+  body      String
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+  steps     CampaignStep[]
+}
+
+model Campaign {
+  id          String         @id @default(cuid())
+  name        String
+  status      CampaignStatus @default(DRAFT)
+  startedAt   DateTime?
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+  steps       CampaignStep[]
+  enrollments Enrollment[]
+}
+
+/// Step 0 is the first email, steps 1..n are follow-ups.
+model CampaignStep {
+  id            String   @id @default(cuid())
+  campaignId    String
+  campaign      Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  order         Int
+  templateId    String
+  template      Template @relation(fields: [templateId], references: [id], onDelete: Restrict)
+  /// Days after the FIRST email at which this step is sent (step 0 is always 0)
+  dayOffset     Int      @default(0)
+  /// Send as a reply in the same thread as the first email ("Re: subject")
+  replyInThread Boolean  @default(true)
+
+  @@unique([campaignId, order])
+}
+
+model Enrollment {
+  id              String           @id @default(cuid())
+  campaignId      String
+  campaign        Campaign         @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  leadId          String
+  lead            Lead             @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  status          EnrollmentStatus @default(ACTIVE)
+  /// Index of the next step to send (equals number of steps sent so far)
+  nextStep        Int              @default(0)
+  nextSendAt      DateTime?
+  /// When step 0 was sent; follow-up dates are computed from this
+  firstSentAt     DateTime?
+  /// Message-ID of the first email, used for threading follow-ups
+  threadMessageId String?
+  threadSubject   String?
+  lastError       String?
+  failCount       Int              @default(0)
+  /// Set while an email is being sent; used to recover sends interrupted by a crash
+  claimedAt       DateTime?
+  stopReason      String?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  emailLogs       EmailLog[]
+
+  @@unique([campaignId, leadId])
+  @@index([status, nextSendAt])
+}
+
+model EmailLog {
+  id           String         @id @default(cuid())
+  enrollmentId String?
+  enrollment   Enrollment?    @relation(fields: [enrollmentId], references: [id], onDelete: SetNull)
+  leadId       String
+  lead         Lead           @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  stepOrder    Int?
+  toEmail      String
+  subject      String
+  messageId    String?        @unique
+  status       EmailLogStatus
+  error        String?
+  sentAt       DateTime       @default(now())
+
+  @@index([sentAt])
+  @@index([leadId])
+}
+
+model Reply {
+  id         String    @id @default(cuid())
+  leadId     String
+  lead       Lead      @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  fromEmail  String
+  subject    String?
+  snippet    String?
+  messageId  String?   @unique
+  kind       ReplyKind @default(REPLY)
+  receivedAt DateTime
+  createdAt  DateTime  @default(now())
+
+  @@index([leadId])
+}
+
+/// Small key/value store (e.g. last processed IMAP UID)
+model AppState {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
